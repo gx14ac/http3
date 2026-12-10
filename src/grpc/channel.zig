@@ -81,6 +81,12 @@ pub const CallOptions = struct {
     metadata: []const Metadata = &.{},
     max_recv_message_size: u32 = 4 * 1024 * 1024,
     max_send_message_size: u32 = 4 * 1024 * 1024,
+    /// The request's grpc-encoding. This library compresses nothing: a
+    /// caller that names one sends its own frames, already encoded and
+    /// flagged, with `Client.sendStreamData`, and decodes what
+    /// `StreamHandle.recv` marks as compressed. What the caller can
+    /// decode it says itself, as grpc-accept-encoding in `metadata`.
+    encoding: []const u8 = "identity",
 };
 
 /// Encodes a timeout in milliseconds as a gRPC Timeout header value.
@@ -526,7 +532,7 @@ pub const Channel = struct {
         const framed = try self.frameMessage(request_data, opts.max_send_message_size);
         defer self.allocator.free(framed);
 
-        var headers = try buildGrpcHeaders(opts.metadata, opts.timeout_ms);
+        var headers = try buildGrpcHeaders(opts.metadata, opts.timeout_ms, opts.encoding);
 
         if (isDeadlineExceeded(deadline)) return ChannelError.DeadlineExceeded;
 
@@ -612,7 +618,7 @@ pub const Channel = struct {
         const framed = try self.frameMessage(payload, opts.max_send_message_size);
         defer self.allocator.free(framed);
 
-        var headers = try buildGrpcHeaders(opts.metadata, opts.timeout_ms);
+        var headers = try buildGrpcHeaders(opts.metadata, opts.timeout_ms, opts.encoding);
 
         const client = self.activeClient();
         const handle = client.request(
@@ -667,7 +673,7 @@ pub const Channel = struct {
         try self.autoConnect();
         self.keepaliveCheck();
         if (self.channel_state == .disconnected) try self.autoConnect();
-        var headers = try buildGrpcHeaders(opts.metadata, opts.timeout_ms);
+        var headers = try buildGrpcHeaders(opts.metadata, opts.timeout_ms, opts.encoding);
 
         const client = self.activeClient();
         const handle = client.request(
@@ -782,13 +788,13 @@ pub const Channel = struct {
         }
     };
 
-    fn buildGrpcHeaders(metadata: []const Metadata, timeout_ms: u64) ChannelError!GrpcHeaders {
+    fn buildGrpcHeaders(metadata: []const Metadata, timeout_ms: u64, encoding: []const u8) ChannelError!GrpcHeaders {
         var result = GrpcHeaders{ .buf = undefined, .count = 0, .timeout_buf = undefined };
 
         const required = [_]h2_client.Header{
             .{ .name = "content-type", .value = "application/grpc" },
             .{ .name = "te", .value = "trailers" },
-            .{ .name = "grpc-encoding", .value = "identity" },
+            .{ .name = "grpc-encoding", .value = encoding },
         };
 
         for (required) |h| {
@@ -877,6 +883,9 @@ pub const StreamHandle = struct {
     send_closed: bool,
     recv_closed: bool,
     deadline_ns: ?i128,
+    /// Whether the message `recv` last returned was flagged compressed: it
+    /// is then in the response's grpc-encoding, for the caller to decode.
+    recv_compressed: bool = false,
 
     /// Send a message on the stream (client-streaming or bidi).
     pub fn send(self: *StreamHandle, payload: []const u8) ChannelError!void {
@@ -918,6 +927,7 @@ pub const StreamHandle = struct {
                 };
                 if (result.payload.len > buf.len) return ChannelError.BufferTooSmall;
                 @memcpy(buf[0..result.payload.len], result.payload);
+                self.recv_compressed = result.compressed;
                 self.recv_buf_pos += result.consumed;
                 return buf[0..result.payload.len];
             }
@@ -973,6 +983,7 @@ pub const StreamHandle = struct {
                         };
                         if (result.payload.len > buf.len) return ChannelError.BufferTooSmall;
                         @memcpy(buf[0..result.payload.len], result.payload);
+                        self.recv_compressed = result.compressed;
                         self.recv_buf_pos += result.consumed;
                         return buf[0..result.payload.len];
                     }

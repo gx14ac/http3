@@ -53,7 +53,9 @@ pub fn encodeMessage(buf: []u8, payload: []const u8, compressed: bool) EncodeErr
 }
 
 /// Decode a gRPC message from a buffer. Returns the payload slice and bytes consumed.
-pub fn decodeMessage(buf: []const u8, max_message_size: u32) DecodeError!struct { payload: []const u8, consumed: usize } {
+/// `compressed` is the frame's flag: the payload is then in the encoding the
+/// peer named in grpc-encoding, and is handed over as it came.
+pub fn decodeMessage(buf: []const u8, max_message_size: u32) DecodeError!struct { payload: []const u8, consumed: usize, compressed: bool } {
     if (buf.len < FrameHeader.encoded_size) return DecodeError.IncompleteMessage;
 
     const hdr = FrameHeader.decode(buf[0..5]);
@@ -65,6 +67,7 @@ pub fn decodeMessage(buf: []const u8, max_message_size: u32) DecodeError!struct 
     return .{
         .payload = buf[5..total],
         .consumed = total,
+        .compressed = hdr.compressed,
     };
 }
 
@@ -81,6 +84,18 @@ test "encode and decode message" {
     const decoded = try decodeMessage(encoded, 1024);
     try std.testing.expectEqualStrings(payload, decoded.payload);
     try std.testing.expectEqual(@as(usize, 5 + payload.len), decoded.consumed);
+}
+
+test "decode says whether the message was flagged compressed, and hands the payload over as it came" {
+    var buf: [64]u8 = undefined;
+    const packed_msg = try encodeMessage(&buf, "\x1f\x8b-not-inflated", true);
+    const got = try decodeMessage(packed_msg, 1024);
+    try std.testing.expect(got.compressed);
+    try std.testing.expectEqualStrings("\x1f\x8b-not-inflated", got.payload);
+
+    var plain_buf: [64]u8 = undefined;
+    const plain = try encodeMessage(&plain_buf, "as it is", false);
+    try std.testing.expect(!(try decodeMessage(plain, 1024)).compressed);
 }
 
 test "encode compressed flag" {
