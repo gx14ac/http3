@@ -64,6 +64,8 @@ pub const ClientError = error{
     FrameSizeError,
     ConnectionClosed,
     GoawayReceived,
+    /// No memory for a header block.
+    OutOfMemory,
 };
 
 /// Buffered frame for per-stream demultiplexing.
@@ -287,30 +289,11 @@ pub const Client = struct {
                         continue;
                     }
 
-                    var hdr_payload: [16384]u8 = undefined;
-                    var total_len: usize = h.payload_len;
-                    if (total_len > hdr_payload.len) return ClientError.BufferTooSmall;
-                    self.readExact(hdr_payload[0..total_len]) catch return ClientError.IoError;
-                    self.conn.payloadConsumed(h.payload_len);
-
-                    if (self.conn.expecting_continuation != null) {
-                        while (self.conn.expecting_continuation != null) {
-                            const cont_event = self.conn.recvFrame() catch |e| return mapConnError(e);
-                            switch (cont_event) {
-                                .continuation => |c| {
-                                    const clen: usize = c.payload_len;
-                                    if (total_len + clen > hdr_payload.len) return ClientError.BufferTooSmall;
-                                    self.readExact(hdr_payload[total_len..][0..clen]) catch return ClientError.IoError;
-                                    self.conn.payloadConsumed(c.payload_len);
-                                    total_len += clen;
-                                },
-                                else => return ClientError.ProtocolError,
-                            }
-                        }
-                    }
+                    const block = try self.readHeaderBlock(h.payload_len);
+                    defer self.allocator.free(block);
 
                     header_count = self.decoder.decode(
-                        hdr_payload[0..total_len],
+                        block,
                         header_out,
                         decode_buf,
                     ) catch {
@@ -398,6 +381,40 @@ pub const Client = struct {
     }
 
     /// Read exact bytes from the connection's reader. Used by gRPC streaming layer.
+    /// The largest header block read, HEADERS and its CONTINUATIONs.
+    pub const max_header_block = 16384;
+
+    /// Reads a header block whose HEADERS frame (of `first_len` bytes) has
+    /// just been announced, with any CONTINUATION frames after it, into
+    /// memory of its own size, which the caller frees. On the heap and only
+    /// as large as the block: it was 16 KiB on the stack of every call that
+    /// could meet one, and a task with a fixed stack pays for that always.
+    pub fn readHeaderBlock(self: *Client, first_len: usize) ClientError![]u8 {
+        if (first_len > max_header_block) return ClientError.BufferTooSmall;
+        var block = self.allocator.alloc(u8, first_len) catch return ClientError.OutOfMemory;
+        errdefer self.allocator.free(block);
+        self.readExact(block) catch return ClientError.IoError;
+        self.conn.payloadConsumed(@intCast(first_len));
+
+        while (self.conn.expecting_continuation != null) {
+            const cont_event = self.conn.recvFrame() catch |e| return mapConnError(e);
+            switch (cont_event) {
+                .continuation => |c| {
+                    const clen: usize = c.payload_len;
+                    if (block.len + clen > max_header_block) return ClientError.BufferTooSmall;
+                    const longer = self.allocator.alloc(u8, block.len + clen) catch return ClientError.OutOfMemory;
+                    @memcpy(longer[0..block.len], block);
+                    self.allocator.free(block);
+                    block = longer;
+                    self.readExact(block[block.len - clen ..]) catch return ClientError.IoError;
+                    self.conn.payloadConsumed(c.payload_len);
+                },
+                else => return ClientError.ProtocolError,
+            }
+        }
+        return block;
+    }
+
     pub fn readPayload(self: *Client, buf: []u8) ClientError!void {
         self.readExact(buf) catch return ClientError.IoError;
     }
@@ -635,7 +652,7 @@ const TestPipe = struct {
     }
 
     fn readFn(ctx: *const anyopaque, buf: []u8) anyerror!usize {
-        const self: *TestPipe = @constCast(@alignCast(@ptrCast(ctx)));
+        const self: *TestPipe = @ptrCast(@alignCast(@constCast(ctx)));
         if (self.read_pos >= self.read_buf.len) return 0;
         const available = self.read_buf[self.read_pos..];
         const len = @min(buf.len, available.len);
@@ -645,7 +662,7 @@ const TestPipe = struct {
     }
 
     fn writeFn(ctx: *const anyopaque, data: []const u8) anyerror!usize {
-        const self: *TestPipe = @constCast(@alignCast(@ptrCast(ctx)));
+        const self: *TestPipe = @ptrCast(@alignCast(@constCast(ctx)));
         try self.write_buf.appendSlice(self.allocator, data);
         return data.len;
     }

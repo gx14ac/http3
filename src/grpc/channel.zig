@@ -23,6 +23,10 @@ const h2_connection = @import("../h2/connection.zig");
 const h2_stream = @import("../h2/stream.zig");
 const conn_pool_mod = @import("conn_pool.zig");
 
+/// Room for a header block's decoded names and values. On the heap for
+/// as long as they are read; 8 KiB of a task's stack otherwise.
+const header_decode_size = 8192;
+
 pub const ChannelError = error{
     ConnectionFailed,
     HandshakeFailed,
@@ -554,12 +558,13 @@ pub const Channel = struct {
         if (isDeadlineExceeded(deadline)) return ChannelError.DeadlineExceeded;
 
         var resp_headers: [32]h2_hpack.HeaderField = undefined;
-        var decode_buf: [8192]u8 = undefined;
+        const decode_buf = self.allocator.alloc(u8, header_decode_size) catch return ChannelError.OutOfMemory;
+        defer self.allocator.free(decode_buf);
 
         const resp = client.recvResponse(
             handle,
             &resp_headers,
-            &decode_buf,
+            decode_buf,
             response_buf,
         ) catch |e| return self.mapAndTrackError(e);
 
@@ -832,6 +837,7 @@ pub const Channel = struct {
             error.FrameSizeError => ChannelError.ProtocolError,
             error.ConnectionClosed => ChannelError.ConnectionClosed,
             error.GoawayReceived => ChannelError.GoawayReceived,
+            error.OutOfMemory => ChannelError.OutOfMemory,
         };
     }
 
@@ -890,6 +896,8 @@ pub const StreamHandle = struct {
     /// come.
     part_len: u32 = 0,
     part_left: u32 = 0,
+    /// final_status.message, copied out of the header block it came in.
+    header_buf: []u8 = &.{},
 
     /// Moves what has not been read yet to the front of recv_buf. The
     /// buffer is the stream's for as long as it is open, and a stream that
@@ -1081,47 +1089,30 @@ pub const StreamHandle = struct {
                         continue;
                     }
 
-                    var hdr_payload: [16384]u8 = undefined;
-                    var total_len: usize = h.payload_len;
-                    if (total_len > hdr_payload.len) return ChannelError.BufferTooSmall;
-                    self.client.readPayload(hdr_payload[0..total_len]) catch return ChannelError.IoError;
-                    self.client.conn.payloadConsumed(h.payload_len);
+                    const block = self.client.readHeaderBlock(h.payload_len) catch |e| return Channel.mapClientError(e);
+                    defer self.allocator.free(block);
 
-                    if (self.client.conn.expecting_continuation != null) {
-                        while (self.client.conn.expecting_continuation != null) {
-                            const cont_event = self.client.recvEvent() catch |e| return switch (e) {
-                                h2_client.ClientError.ProtocolError => ChannelError.ProtocolError,
-                                h2_client.ClientError.IoError => ChannelError.IoError,
-                                h2_client.ClientError.ConnectionClosed => ChannelError.ConnectionClosed,
-                                h2_client.ClientError.GoawayReceived => ChannelError.GoawayReceived,
-                                h2_client.ClientError.FrameSizeError => ChannelError.ProtocolError,
-                                else => ChannelError.ProtocolError,
-                            };
-                            switch (cont_event) {
-                                .continuation => |c| {
-                                    const clen: usize = c.payload_len;
-                                    if (total_len + clen > hdr_payload.len) return ChannelError.BufferTooSmall;
-                                    self.client.readPayload(hdr_payload[total_len..][0..clen]) catch return ChannelError.IoError;
-                                    self.client.conn.payloadConsumed(c.payload_len);
-                                    total_len += clen;
-                                },
-                                else => return ChannelError.ProtocolError,
-                            }
-                        }
-                    }
-
+                    const decode_buf = self.allocator.alloc(u8, header_decode_size) catch return ChannelError.OutOfMemory;
+                    defer self.allocator.free(decode_buf);
                     var headers: [32]h2_hpack.HeaderField = undefined;
-                    var decode_buf: [8192]u8 = undefined;
                     const count = self.client.decoder.decode(
-                        hdr_payload[0..total_len],
+                        block,
                         &headers,
-                        &decode_buf,
+                        decode_buf,
                     ) catch return ChannelError.InvalidResponse;
 
                     // Check if this has grpc-status (trailers)
                     const parsed = parseGrpcStatus(headers[0..count]);
                     if (parsed.code != .ok or hasGrpcStatusHeader(headers[0..count])) {
                         self.final_status = parsed;
+                        // The message outlives the block it came in: a
+                        // copy of its own, the stream's until deinit.
+                        if (self.header_buf.len > 0) self.allocator.free(self.header_buf);
+                        self.header_buf = &.{};
+                        if (parsed.message.len > 0) {
+                            self.header_buf = self.allocator.dupe(u8, parsed.message) catch return ChannelError.OutOfMemory;
+                            self.final_status.?.message = self.header_buf;
+                        }
                     }
 
                     // The HTTP/2 stream moves with it: trailers end it, and
@@ -1183,6 +1174,8 @@ pub const StreamHandle = struct {
             }
         }
         self.recv_buf.deinit(self.allocator);
+        if (self.header_buf.len > 0) self.allocator.free(self.header_buf);
+        self.header_buf = &.{};
     }
 
     fn h2Stream(self: *StreamHandle) ?*h2_stream.Stream {
@@ -1333,12 +1326,12 @@ fn buildGrpcResponse(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(
 }
 
 fn buildStreamingResponse(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), stream_id: u31, messages: []const []const u8, grpc_code: u8) !void {
-    return buildStreamingResponseIn(allocator, buf, stream_id, messages, grpc_code, std.math.maxInt(usize));
+    return buildStreamingResponseIn(allocator, buf, stream_id, messages, grpc_code, std.math.maxInt(usize), null);
 }
 
 /// The same, with each gRPC message split across DATA frames of at most
 /// `chunk` bytes, as a large one comes from a real server.
-fn buildStreamingResponseIn(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), stream_id: u31, messages: []const []const u8, grpc_code: u8, chunk: usize) !void {
+fn buildStreamingResponseIn(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), stream_id: u31, messages: []const []const u8, grpc_code: u8, chunk: usize, grpc_message: ?[]const u8) !void {
     var enc = h2_hpack.Encoder.init(4096);
 
     // Response HEADERS
@@ -1386,6 +1379,7 @@ fn buildStreamingResponseIn(allocator: std.mem.Allocator, buf: *std.ArrayListUnm
     var status_str: [3]u8 = undefined;
     const status_slice = std.fmt.bufPrint(&status_str, "{d}", .{grpc_code}) catch "0";
     toffset += enc.encodeHeader(trailer_block[toffset..], "grpc-status", status_slice, .without_indexing);
+    if (grpc_message) |m| toffset += enc.encodeHeader(trailer_block[toffset..], "grpc-message", m, .without_indexing);
 
     const trailer_fh = h2_frame.FrameHeader{
         .length = @intCast(toffset),
@@ -1401,7 +1395,7 @@ fn buildStreamingResponseIn(allocator: std.mem.Allocator, buf: *std.ArrayListUnm
 test "channel unary RPC success" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
 
     try buildServerPreface(allocator, &server_data);
@@ -1423,7 +1417,7 @@ test "channel unary RPC success" {
 test "channel unary RPC with grpc error" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
 
     try buildServerPreface(allocator, &server_data);
@@ -1444,7 +1438,7 @@ test "channel unary RPC with grpc error" {
 test "channel unary RPC with metadata" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
 
     try buildServerPreface(allocator, &server_data);
@@ -1540,7 +1534,7 @@ test "server streaming: a message split across frames is given its room once its
     try buildServerPreface(allocator, &server_data);
 
     const big = "y" ** 3000;
-    try buildStreamingResponseIn(allocator, &server_data, 1, &.{big}, 0, 1000);
+    try buildStreamingResponseIn(allocator, &server_data, 1, &.{big}, 0, 1000, null);
 
     var pipe = TestPipe.init(allocator, server_data.items);
     defer pipe.deinit();
@@ -1566,7 +1560,7 @@ test "server streaming: recvPart hands a message out a piece at a time, holding 
 
     var big: [3000]u8 = undefined;
     for (&big, 0..) |*b, i| b.* = @truncate(i * 7);
-    try buildStreamingResponseIn(allocator, &server_data, 1, &.{ &big, "", "tail" }, 0, 1000);
+    try buildStreamingResponseIn(allocator, &server_data, 1, &.{ &big, "", "tail" }, 0, 1000, null);
 
     var pipe = TestPipe.init(allocator, server_data.items);
     defer pipe.deinit();
@@ -1635,6 +1629,34 @@ test "server streaming with error status" {
     try std.testing.expectEqual(grpc_status.Code.internal, stream.getStatus().code);
 }
 
+test "server streaming: the trailers' grpc-message can still be read once recv has returned" {
+    const allocator = std.testing.allocator;
+
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
+    defer server_data.deinit(allocator);
+    try buildServerPreface(allocator, &server_data);
+    try buildStreamingResponseIn(allocator, &server_data, 1, &.{"partial"}, 7, std.math.maxInt(usize), "not on this tenant");
+
+    var pipe = TestPipe.init(allocator, server_data.items);
+    defer pipe.deinit();
+    var ch = Channel.init(allocator, pipe.reader(), pipe.writer(), "test.example.com", .{});
+    try ch.handshake();
+    var stream = try ch.serverStream("/test.Service/StreamMethod", "request", .{});
+    defer stream.deinit();
+
+    var buf: [256]u8 = undefined;
+    _ = try stream.recv(&buf);
+    try std.testing.expect((try stream.recv(&buf)) == null);
+    // Whatever recv had on its stack is overwritten by now.
+    var scratch: [32 * 1024]u8 = undefined;
+    @memset(&scratch, 0x55);
+    std.mem.doNotOptimizeAway(&scratch);
+
+    const status = stream.getStatus();
+    try std.testing.expectEqual(grpc_status.Code.permission_denied, status.code);
+    try std.testing.expectEqualStrings("not on this tenant", status.message);
+}
+
 test "too many headers returns error" {
     const allocator = std.testing.allocator;
 
@@ -1643,7 +1665,7 @@ test "too many headers returns error" {
         m.* = .{ .key = "x-custom", .value = "val" };
     }
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
     try buildServerPreface(allocator, &server_data);
 
@@ -1661,7 +1683,7 @@ test "too many headers returns error" {
 test "message too large returns error" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
     try buildServerPreface(allocator, &server_data);
 
@@ -1721,7 +1743,7 @@ test "channel reconnect after disconnect" {
 test "channel reconnect after shutdown fails" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
     try buildServerPreface(allocator, &server_data);
 
@@ -1739,7 +1761,7 @@ test "channel reconnect after shutdown fails" {
 test "channel needsReconnect after goaway" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
     try buildServerPreface(allocator, &server_data);
 
@@ -1819,7 +1841,7 @@ test "isDeadlineExceeded works with computeDeadlineNs" {
 test "grpc-timeout header included in request" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
     try buildServerPreface(allocator, &server_data);
 
@@ -1846,7 +1868,7 @@ test "grpc-timeout header included in request" {
 test "retry policy retries on UNAVAILABLE then succeeds" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
     try buildServerPreface(allocator, &server_data);
 
@@ -1873,7 +1895,7 @@ test "retry policy retries on UNAVAILABLE then succeeds" {
 test "retry policy exhausts max_attempts" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
     try buildServerPreface(allocator, &server_data);
 
@@ -1900,7 +1922,7 @@ test "retry policy exhausts max_attempts" {
 test "retry policy does not retry non-retryable status" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
     try buildServerPreface(allocator, &server_data);
 
@@ -1925,7 +1947,7 @@ test "retry policy does not retry non-retryable status" {
 test "retry policy no retry without policy" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
     try buildServerPreface(allocator, &server_data);
 
@@ -2001,7 +2023,7 @@ test "connect resolves picks and dials" {
     const allocator = std.testing.allocator;
 
     // Build server preface + response for after handshake
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
     try buildServerPreface(allocator, &server_data);
     try buildGrpcResponse(allocator, &server_data, 1, "managed_response", 0);
@@ -2115,7 +2137,7 @@ test "auto-reconnect on managed channel" {
     const allocator = std.testing.allocator;
 
     // Build server data for two handshakes + two RPCs
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
 
     // First connection: handshake + RPC
@@ -2164,7 +2186,7 @@ test "auto-reconnect on managed channel" {
 test "balancer feedback: reportSuccess on OK" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
     try buildServerPreface(allocator, &server_data);
     try buildGrpcResponse(allocator, &server_data, 1, "ok", 0);
@@ -2196,7 +2218,7 @@ test "balancer feedback: reportSuccess on OK" {
 test "balancer feedback: reportFailure on error status" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
     try buildServerPreface(allocator, &server_data);
     try buildGrpcResponse(allocator, &server_data, 1, "", 14); // UNAVAILABLE
@@ -2261,7 +2283,7 @@ const CountingBalancer = struct {
 test "auto-reconnect not triggered on non-managed channel" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
     try buildServerPreface(allocator, &server_data);
     try buildGrpcResponse(allocator, &server_data, 1, "ok", 0);
@@ -2285,7 +2307,7 @@ test "auto-reconnect not triggered on non-managed channel" {
 test "keepalive: disabled by default (interval_ms=0 does nothing)" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
     try buildServerPreface(allocator, &server_data);
     try buildGrpcResponse(allocator, &server_data, 1, "resp", 0);
@@ -2305,7 +2327,7 @@ test "keepalive: disabled by default (interval_ms=0 does nothing)" {
 test "keepalive: sends ping after interval elapsed" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
     try buildServerPreface(allocator, &server_data);
 
@@ -2329,7 +2351,7 @@ test "keepalive: sends ping after interval elapsed" {
 test "keepalive: timeout triggers disconnect" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
     try buildServerPreface(allocator, &server_data);
 
@@ -2352,7 +2374,7 @@ test "keepalive: timeout triggers disconnect" {
 test "keepalive: recordActivity resets state" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
     try buildServerPreface(allocator, &server_data);
 
@@ -2373,7 +2395,7 @@ test "keepalive: recordActivity resets state" {
 test "channel: GOAWAY marks pooled conn as draining not failed" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
     try buildServerPreface(allocator, &server_data);
 
@@ -2427,7 +2449,7 @@ test "channel: GOAWAY marks pooled conn as draining not failed" {
 test "channel: IO error marks pooled conn as failed" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
     try buildServerPreface(allocator, &server_data);
 
