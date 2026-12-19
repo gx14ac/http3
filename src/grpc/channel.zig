@@ -1007,6 +1007,13 @@ pub const StreamHandle = struct {
                 self.recv_buf_pos += n;
                 const offset = self.part_len - self.part_left;
                 self.part_left -= @intCast(n);
+                // A frame read to the end goes back to the heap: a reader
+                // that reads in pieces is one that has no room to keep the
+                // largest frame it has seen (16 KiB by default).
+                if (self.recv_buf_pos == self.recv_buf.items.len) {
+                    self.recv_buf.clearAndFree(self.allocator);
+                    self.recv_buf_pos = 0;
+                }
                 return .{ .bytes = buf[0..n], .offset = offset, .len = self.part_len };
             }
             if (self.recv_closed) return null;
@@ -1038,8 +1045,15 @@ pub const StreamHandle = struct {
                         if (old_len + payload_len > self.max_recv_message_size + message.FrameHeader.encoded_size) {
                             return ChannelError.MessageTooLarge;
                         }
-                        if (whole) self.reserveMessage(old_len + payload_len) catch
-                            return ChannelError.OutOfMemory;
+                        // Only the room asked for: the list's own growth
+                        // takes half as much again, 24 KiB for a 16 KiB
+                        // frame.
+                        if (whole) {
+                            self.reserveMessage(old_len + payload_len) catch return ChannelError.OutOfMemory;
+                        } else {
+                            self.recv_buf.ensureTotalCapacityPrecise(self.allocator, old_len + payload_len) catch
+                                return ChannelError.OutOfMemory;
+                        }
                         self.recv_buf.resize(self.allocator, old_len + payload_len) catch
                             return ChannelError.OutOfMemory;
                         self.client.readPayload(self.recv_buf.items[old_len..]) catch
@@ -1570,10 +1584,13 @@ test "server streaming: recvPart hands a message out a piece at a time, holding 
         try std.testing.expectEqual(@as(u32, @intCast(at)), part.offset);
         @memcpy(got[at..][0..part.bytes.len], part.bytes);
         at += part.bytes.len;
-        // A frame and what was left of the one before, never the message.
-        try std.testing.expect(stream.recv_buf.capacity < 2 * 1000 + 16);
+        // A frame is read only once the one before it is: one frame, and
+        // no more room than it takes.
+        try std.testing.expect(stream.recv_buf.capacity <= 1000);
         if (part.last()) break;
     }
+    // Read to the end of a frame, nothing is kept.
+    try std.testing.expectEqual(@as(usize, 0), stream.recv_buf.capacity);
     try std.testing.expectEqualSlices(u8, &big, &got);
 
     const empty = (try stream.recvPart(&buf)).?;
