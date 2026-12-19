@@ -887,6 +887,36 @@ pub const StreamHandle = struct {
     /// is then in the response's grpc-encoding, for the caller to decode.
     recv_compressed: bool = false,
 
+    /// Moves what has not been read yet to the front of recv_buf. The
+    /// buffer is the stream's for as long as it is open, and a stream that
+    /// stays open for days (a server's feed of updates) would otherwise
+    /// keep every message it ever carried. Only between messages: what
+    /// recv hands out is a copy in the caller's buffer.
+    fn dropConsumed(self: *StreamHandle) void {
+        if (self.recv_buf_pos == 0) return;
+        const rest = self.recv_buf.items[self.recv_buf_pos..];
+        std.mem.copyForwards(u8, self.recv_buf.items[0..rest.len], rest);
+        self.recv_buf.items.len = rest.len;
+        self.recv_buf_pos = 0;
+    }
+
+    /// Room for the whole of the message being read, once its gRPC header
+    /// is in: grown to fit in one step rather than a frame at a time, which
+    /// on a heap that cannot grow a block in place holds the old buffer and
+    /// a larger one at once, again and again. `want` is what the next frame
+    /// needs; more is taken only for the message the header announces.
+    fn reserveMessage(self: *StreamHandle, want: usize) error{OutOfMemory}!void {
+        const held = self.recv_buf.items[self.recv_buf_pos..];
+        var need = want;
+        if (held.len >= message.FrameHeader.encoded_size) {
+            const len = std.mem.readInt(u32, held[1..5], .big);
+            if (len <= self.max_recv_message_size) {
+                need = @max(need, self.recv_buf_pos + message.FrameHeader.encoded_size + len);
+            }
+        }
+        try self.recv_buf.ensureTotalCapacityPrecise(self.allocator, need);
+    }
+
     /// Send a message on the stream (client-streaming or bidi).
     pub fn send(self: *StreamHandle, payload: []const u8) ChannelError!void {
         if (isDeadlineExceeded(self.deadline_ns)) return ChannelError.DeadlineExceeded;
@@ -912,6 +942,7 @@ pub const StreamHandle = struct {
     pub fn recv(self: *StreamHandle, buf: []u8) ChannelError!?[]const u8 {
         if (isDeadlineExceeded(self.deadline_ns)) return ChannelError.DeadlineExceeded;
         if (self.recv_closed) return null;
+        self.dropConsumed();
 
         while (true) {
             // Try to decode a message from buffered data
@@ -951,6 +982,8 @@ pub const StreamHandle = struct {
                         if (old_len + payload_len > self.max_recv_message_size + message.FrameHeader.encoded_size) {
                             return ChannelError.MessageTooLarge;
                         }
+                        self.reserveMessage(old_len + payload_len) catch
+                            return ChannelError.OutOfMemory;
                         self.recv_buf.resize(self.allocator, old_len + payload_len) catch
                             return ChannelError.OutOfMemory;
                         self.client.readPayload(self.recv_buf.items[old_len..]) catch
@@ -1149,7 +1182,7 @@ const TestPipe = struct {
         return .{
             .read_buf = input,
             .read_pos = 0,
-            .write_buf = .{},
+            .write_buf = .empty,
             .allocator = allocator,
         };
     }
@@ -1249,6 +1282,12 @@ fn buildGrpcResponse(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(
 }
 
 fn buildStreamingResponse(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), stream_id: u31, messages: []const []const u8, grpc_code: u8) !void {
+    return buildStreamingResponseIn(allocator, buf, stream_id, messages, grpc_code, std.math.maxInt(usize));
+}
+
+/// The same, with each gRPC message split across DATA frames of at most
+/// `chunk` bytes, as a large one comes from a real server.
+fn buildStreamingResponseIn(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), stream_id: u31, messages: []const []const u8, grpc_code: u8, chunk: usize) !void {
     var enc = h2_hpack.Encoder.init(4096);
 
     // Response HEADERS
@@ -1270,18 +1309,24 @@ fn buildStreamingResponse(allocator: std.mem.Allocator, buf: *std.ArrayListUnman
 
     // Multiple DATA frames, each with a gRPC-framed message
     for (messages) |msg| {
-        var msg_frame: [1024]u8 = undefined;
-        const framed = try message.encodeMessage(&msg_frame, msg, false);
+        const msg_frame = try allocator.alloc(u8, msg.len + message.FrameHeader.encoded_size);
+        defer allocator.free(msg_frame);
+        const framed = try message.encodeMessage(msg_frame, msg, false);
 
-        const data_fh = h2_frame.FrameHeader{
-            .length = @intCast(framed.len),
-            .frame_type = .data,
-            .flags = .{},
-            .stream_id = stream_id,
-        };
-        data_fh.encode(&frame_buf);
-        try buf.appendSlice(allocator, &frame_buf);
-        try buf.appendSlice(allocator, framed);
+        var at: usize = 0;
+        while (at < framed.len) {
+            const part = framed[at..][0..@min(chunk, framed.len - at)];
+            const data_fh = h2_frame.FrameHeader{
+                .length = @intCast(part.len),
+                .frame_type = .data,
+                .flags = .{},
+                .stream_id = stream_id,
+            };
+            data_fh.encode(&frame_buf);
+            try buf.appendSlice(allocator, &frame_buf);
+            try buf.appendSlice(allocator, part);
+            at += part.len;
+        }
     }
 
     // Trailers
@@ -1406,6 +1451,59 @@ test "server streaming multiple messages" {
     try std.testing.expect(m4 == null);
 
     try std.testing.expect(stream.getStatus().isOk());
+}
+
+test "server streaming: what has been read is not kept, however many messages the stream carries" {
+    const allocator = std.testing.allocator;
+
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
+    defer server_data.deinit(allocator);
+    try buildServerPreface(allocator, &server_data);
+
+    const one = "x" ** 1000;
+    const messages = [_][]const u8{one} ** 40;
+    try buildStreamingResponse(allocator, &server_data, 1, &messages, 0);
+
+    var pipe = TestPipe.init(allocator, server_data.items);
+    defer pipe.deinit();
+    var ch = Channel.init(allocator, pipe.reader(), pipe.writer(), "test.example.com", .{});
+    try ch.handshake();
+    var stream = try ch.serverStream("/test.Service/StreamMethod", "request", .{});
+    defer stream.deinit();
+
+    var buf: [2048]u8 = undefined;
+    for (messages) |want| {
+        const got = try stream.recv(&buf);
+        try std.testing.expectEqualStrings(want, got.?);
+        // At most the message just read and the one after it.
+        try std.testing.expect(stream.recv_buf.items.len <= 2 * (one.len + message.FrameHeader.encoded_size));
+    }
+    try std.testing.expect((try stream.recv(&buf)) == null);
+}
+
+test "server streaming: a message split across frames is given its room once its header is in" {
+    const allocator = std.testing.allocator;
+
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
+    defer server_data.deinit(allocator);
+    try buildServerPreface(allocator, &server_data);
+
+    const big = "y" ** 3000;
+    try buildStreamingResponseIn(allocator, &server_data, 1, &.{big}, 0, 1000);
+
+    var pipe = TestPipe.init(allocator, server_data.items);
+    defer pipe.deinit();
+    var ch = Channel.init(allocator, pipe.reader(), pipe.writer(), "test.example.com", .{});
+    try ch.handshake();
+    var stream = try ch.serverStream("/test.Service/StreamMethod", "request", .{});
+    defer stream.deinit();
+
+    var buf: [4096]u8 = undefined;
+    const got = try stream.recv(&buf);
+    try std.testing.expectEqualStrings(big, got.?);
+    // Exactly the message and its header: not a frame at a time, which
+    // grows past it.
+    try std.testing.expectEqual(big.len + message.FrameHeader.encoded_size, stream.recv_buf.capacity);
 }
 
 test "server streaming with error status" {
