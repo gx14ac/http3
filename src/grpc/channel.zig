@@ -374,7 +374,7 @@ pub const Channel = struct {
         opts: CallOptions,
         response_buf: []u8,
     ) ChannelError!UnaryResult {
-        const self: *Channel = @constCast(@alignCast(@ptrCast(ctx)));
+        const self: *Channel = @ptrCast(@alignCast(@constCast(ctx)));
         return self.unaryWithRetry(self.current_method, request_data, opts, response_buf);
     }
 
@@ -736,7 +736,7 @@ pub const Channel = struct {
         request_data: ?[]const u8,
         opts: CallOptions,
     ) ChannelError!StreamHandle {
-        const self: *Channel = @constCast(@alignCast(@ptrCast(ctx)));
+        const self: *Channel = @ptrCast(@alignCast(@constCast(ctx)));
         return switch (self.current_stream_type) {
             .server_streaming => self.serverStreamInternal(request_data, opts),
             .client_streaming, .bidi_streaming => self.clientStreamInternal(request_data, opts),
@@ -886,6 +886,40 @@ pub const StreamHandle = struct {
     /// Whether the message `recv` last returned was flagged compressed: it
     /// is then in the response's grpc-encoding, for the caller to decode.
     recv_compressed: bool = false,
+    /// recvPart: the message being read, and how much of it is still to
+    /// come.
+    part_len: u32 = 0,
+    part_left: u32 = 0,
+
+    /// Moves what has not been read yet to the front of recv_buf. The
+    /// buffer is the stream's for as long as it is open, and a stream that
+    /// stays open for days (a server's feed of updates) would otherwise
+    /// keep every message it ever carried. Only between messages: what
+    /// recv hands out is a copy in the caller's buffer.
+    fn dropConsumed(self: *StreamHandle) void {
+        if (self.recv_buf_pos == 0) return;
+        const rest = self.recv_buf.items[self.recv_buf_pos..];
+        std.mem.copyForwards(u8, self.recv_buf.items[0..rest.len], rest);
+        self.recv_buf.items.len = rest.len;
+        self.recv_buf_pos = 0;
+    }
+
+    /// Room for the whole of the message being read, once its gRPC header
+    /// is in: grown to fit in one step rather than a frame at a time, which
+    /// on a heap that cannot grow a block in place holds the old buffer and
+    /// a larger one at once, again and again. `want` is what the next frame
+    /// needs; more is taken only for the message the header announces.
+    fn reserveMessage(self: *StreamHandle, want: usize) error{OutOfMemory}!void {
+        const held = self.recv_buf.items[self.recv_buf_pos..];
+        var need = want;
+        if (held.len >= message.FrameHeader.encoded_size) {
+            const len = std.mem.readInt(u32, held[1..5], .big);
+            if (len <= self.max_recv_message_size) {
+                need = @max(need, self.recv_buf_pos + message.FrameHeader.encoded_size + len);
+            }
+        }
+        try self.recv_buf.ensureTotalCapacityPrecise(self.allocator, need);
+    }
 
     /// Send a message on the stream (client-streaming or bidi).
     pub fn send(self: *StreamHandle, payload: []const u8) ChannelError!void {
@@ -911,30 +945,90 @@ pub const StreamHandle = struct {
     /// Receive the next message from the stream. Returns null when the stream ends.
     pub fn recv(self: *StreamHandle, buf: []u8) ChannelError!?[]const u8 {
         if (isDeadlineExceeded(self.deadline_ns)) return ChannelError.DeadlineExceeded;
-        if (self.recv_closed) return null;
+        self.dropConsumed();
 
         while (true) {
-            // Try to decode a message from buffered data
             const buffered = self.recv_buf.items[self.recv_buf_pos..];
             if (buffered.len >= message.FrameHeader.encoded_size) {
-                const result = message.decodeMessage(buffered, self.max_recv_message_size) catch |e| return switch (e) {
-                    error.MessageTooLarge => ChannelError.MessageTooLarge,
-                    error.IncompleteMessage => {
-                        // Need more data, fall through to read next frame
-                        break;
-                    },
-                    error.BufferTooSmall => ChannelError.BufferTooSmall,
-                };
-                if (result.payload.len > buf.len) return ChannelError.BufferTooSmall;
-                @memcpy(buf[0..result.payload.len], result.payload);
-                self.recv_compressed = result.compressed;
-                self.recv_buf_pos += result.consumed;
-                return buf[0..result.payload.len];
+                if (message.decodeMessage(buffered, self.max_recv_message_size)) |result| {
+                    if (result.payload.len > buf.len) return ChannelError.BufferTooSmall;
+                    @memcpy(buf[0..result.payload.len], result.payload);
+                    self.recv_compressed = result.compressed;
+                    self.recv_buf_pos += result.consumed;
+                    return buf[0..result.payload.len];
+                } else |e| switch (e) {
+                    error.MessageTooLarge => return ChannelError.MessageTooLarge,
+                    error.BufferTooSmall => return ChannelError.BufferTooSmall,
+                    error.IncompleteMessage => {},
+                }
             }
-            break;
+            if (self.recv_closed) return null;
+            if (!try self.pull(true)) return null;
         }
+    }
 
-        // Read frames from the connection until we get enough data or stream ends
+    /// A piece of a message from recvPart: `bytes` are the message's from
+    /// `offset`, of `len` in all; the last piece ends at `len`.
+    pub const Part = struct {
+        bytes: []const u8,
+        offset: u32,
+        len: u32,
+
+        pub fn last(self: Part) bool {
+            return self.offset + self.bytes.len == self.len;
+        }
+    };
+
+    /// The next piece of the message being read, at most buf.len bytes,
+    /// copied into buf; null when the stream has ended. For a reader with
+    /// less memory than a message is long: no more than a frame of it is
+    /// held at once, where recv holds all of it. A message of length 0
+    /// comes as one empty piece. Compressed messages are refused: they
+    /// cannot be read a piece at a time.
+    pub fn recvPart(self: *StreamHandle, buf: []u8) ChannelError!?Part {
+        if (isDeadlineExceeded(self.deadline_ns)) return ChannelError.DeadlineExceeded;
+        self.dropConsumed();
+
+        while (true) {
+            const held = self.recv_buf.items[self.recv_buf_pos..];
+            if (self.part_left == 0 and held.len >= message.FrameHeader.encoded_size) {
+                if (held[0] != 0) return ChannelError.InvalidResponse;
+                const len = std.mem.readInt(u32, held[1..5], .big);
+                if (len > self.max_recv_message_size) return ChannelError.MessageTooLarge;
+                self.recv_buf_pos += message.FrameHeader.encoded_size;
+                self.part_len = len;
+                self.part_left = len;
+                if (len == 0) return .{ .bytes = buf[0..0], .offset = 0, .len = 0 };
+                continue;
+            }
+            if (self.part_left > 0 and held.len > 0) {
+                const n = @min(held.len, self.part_left, buf.len);
+                @memcpy(buf[0..n], held[0..n]);
+                self.recv_buf_pos += n;
+                const offset = self.part_len - self.part_left;
+                self.part_left -= @intCast(n);
+                // A frame read to the end goes back to the heap: a reader
+                // that reads in pieces is one that has no room to keep the
+                // largest frame it has seen (16 KiB by default).
+                if (self.recv_buf_pos == self.recv_buf.items.len) {
+                    self.recv_buf.clearAndFree(self.allocator);
+                    self.recv_buf_pos = 0;
+                }
+                return .{ .bytes = buf[0..n], .offset = offset, .len = self.part_len };
+            }
+            if (self.recv_closed) return null;
+            if (!try self.pull(false)) return null;
+            // What came is read before anything more is: only what is left
+            // of it stays in recv_buf.
+            self.dropConsumed();
+        }
+    }
+
+    /// Reads frames until one DATA frame of this stream has been added
+    /// to recv_buf (true), or the stream has ended (false: trailers, or a
+    /// reset). `whole`: grow the buffer to the size of the message being
+    /// read once its header is in, for a caller that wants it whole.
+    fn pull(self: *StreamHandle, whole: bool) ChannelError!bool {
         while (true) {
             const event = self.client.recvEvent() catch |e| return Channel.mapClientError(e);
             switch (event) {
@@ -950,6 +1044,15 @@ pub const StreamHandle = struct {
                         const old_len = self.recv_buf.items.len;
                         if (old_len + payload_len > self.max_recv_message_size + message.FrameHeader.encoded_size) {
                             return ChannelError.MessageTooLarge;
+                        }
+                        // Only the room asked for: the list's own growth
+                        // takes half as much again, 24 KiB for a 16 KiB
+                        // frame.
+                        if (whole) {
+                            self.reserveMessage(old_len + payload_len) catch return ChannelError.OutOfMemory;
+                        } else {
+                            self.recv_buf.ensureTotalCapacityPrecise(self.allocator, old_len + payload_len) catch
+                                return ChannelError.OutOfMemory;
                         }
                         self.recv_buf.resize(self.allocator, old_len + payload_len) catch
                             return ChannelError.OutOfMemory;
@@ -969,26 +1072,7 @@ pub const StreamHandle = struct {
                     if (d.end_stream) {
                         self.recv_closed = true;
                     }
-
-                    // Try to decode
-                    const buffered = self.recv_buf.items[self.recv_buf_pos..];
-                    if (buffered.len >= message.FrameHeader.encoded_size) {
-                        const result = message.decodeMessage(buffered, self.max_recv_message_size) catch |e| return switch (e) {
-                            error.MessageTooLarge => ChannelError.MessageTooLarge,
-                            error.IncompleteMessage => {
-                                if (self.recv_closed) return null;
-                                continue;
-                            },
-                            error.BufferTooSmall => ChannelError.BufferTooSmall,
-                        };
-                        if (result.payload.len > buf.len) return ChannelError.BufferTooSmall;
-                        @memcpy(buf[0..result.payload.len], result.payload);
-                        self.recv_compressed = result.compressed;
-                        self.recv_buf_pos += result.consumed;
-                        return buf[0..result.payload.len];
-                    }
-
-                    if (self.recv_closed) return null;
+                    return true;
                 },
                 .headers => |h| {
                     if (h.stream_id != self.handle.stream_id) {
@@ -1045,7 +1129,7 @@ pub const StreamHandle = struct {
                     if (self.h2Stream()) |s| s.recvHeaders(h.end_stream) catch {};
                     if (h.end_stream) {
                         self.recv_closed = true;
-                        return null;
+                        return false;
                     }
                 },
                 .rst_stream => |r| {
@@ -1053,7 +1137,7 @@ pub const StreamHandle = struct {
                         if (self.h2Stream()) |s| s.recvReset();
                         self.recv_closed = true;
                         self.final_status = .{ .code = .internal, .message = "stream reset" };
-                        return null;
+                        return false;
                     }
                 },
                 .goaway => {
@@ -1149,7 +1233,7 @@ const TestPipe = struct {
         return .{
             .read_buf = input,
             .read_pos = 0,
-            .write_buf = .{},
+            .write_buf = .empty,
             .allocator = allocator,
         };
     }
@@ -1167,7 +1251,7 @@ const TestPipe = struct {
     }
 
     fn readFn(ctx: *const anyopaque, buf: []u8) anyerror!usize {
-        const self: *TestPipe = @constCast(@alignCast(@ptrCast(ctx)));
+        const self: *TestPipe = @ptrCast(@alignCast(@constCast(ctx)));
         if (self.read_pos >= self.read_buf.len) return 0;
         const available = self.read_buf[self.read_pos..];
         const len = @min(buf.len, available.len);
@@ -1177,7 +1261,7 @@ const TestPipe = struct {
     }
 
     fn writeFn(ctx: *const anyopaque, data: []const u8) anyerror!usize {
-        const self: *TestPipe = @constCast(@alignCast(@ptrCast(ctx)));
+        const self: *TestPipe = @ptrCast(@alignCast(@constCast(ctx)));
         try self.write_buf.appendSlice(self.allocator, data);
         return data.len;
     }
@@ -1249,6 +1333,12 @@ fn buildGrpcResponse(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(
 }
 
 fn buildStreamingResponse(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), stream_id: u31, messages: []const []const u8, grpc_code: u8) !void {
+    return buildStreamingResponseIn(allocator, buf, stream_id, messages, grpc_code, std.math.maxInt(usize));
+}
+
+/// The same, with each gRPC message split across DATA frames of at most
+/// `chunk` bytes, as a large one comes from a real server.
+fn buildStreamingResponseIn(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), stream_id: u31, messages: []const []const u8, grpc_code: u8, chunk: usize) !void {
     var enc = h2_hpack.Encoder.init(4096);
 
     // Response HEADERS
@@ -1270,18 +1360,24 @@ fn buildStreamingResponse(allocator: std.mem.Allocator, buf: *std.ArrayListUnman
 
     // Multiple DATA frames, each with a gRPC-framed message
     for (messages) |msg| {
-        var msg_frame: [1024]u8 = undefined;
-        const framed = try message.encodeMessage(&msg_frame, msg, false);
+        const msg_frame = try allocator.alloc(u8, msg.len + message.FrameHeader.encoded_size);
+        defer allocator.free(msg_frame);
+        const framed = try message.encodeMessage(msg_frame, msg, false);
 
-        const data_fh = h2_frame.FrameHeader{
-            .length = @intCast(framed.len),
-            .frame_type = .data,
-            .flags = .{},
-            .stream_id = stream_id,
-        };
-        data_fh.encode(&frame_buf);
-        try buf.appendSlice(allocator, &frame_buf);
-        try buf.appendSlice(allocator, framed);
+        var at: usize = 0;
+        while (at < framed.len) {
+            const part = framed[at..][0..@min(chunk, framed.len - at)];
+            const data_fh = h2_frame.FrameHeader{
+                .length = @intCast(part.len),
+                .frame_type = .data,
+                .flags = .{},
+                .stream_id = stream_id,
+            };
+            data_fh.encode(&frame_buf);
+            try buf.appendSlice(allocator, &frame_buf);
+            try buf.appendSlice(allocator, part);
+            at += part.len;
+        }
     }
 
     // Trailers
@@ -1374,7 +1470,7 @@ test "channel unary RPC with metadata" {
 test "server streaming multiple messages" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
 
     try buildServerPreface(allocator, &server_data);
@@ -1408,10 +1504,111 @@ test "server streaming multiple messages" {
     try std.testing.expect(stream.getStatus().isOk());
 }
 
+test "server streaming: what has been read is not kept, however many messages the stream carries" {
+    const allocator = std.testing.allocator;
+
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
+    defer server_data.deinit(allocator);
+    try buildServerPreface(allocator, &server_data);
+
+    const one = "x" ** 1000;
+    const messages = [_][]const u8{one} ** 40;
+    try buildStreamingResponse(allocator, &server_data, 1, &messages, 0);
+
+    var pipe = TestPipe.init(allocator, server_data.items);
+    defer pipe.deinit();
+    var ch = Channel.init(allocator, pipe.reader(), pipe.writer(), "test.example.com", .{});
+    try ch.handshake();
+    var stream = try ch.serverStream("/test.Service/StreamMethod", "request", .{});
+    defer stream.deinit();
+
+    var buf: [2048]u8 = undefined;
+    for (messages) |want| {
+        const got = try stream.recv(&buf);
+        try std.testing.expectEqualStrings(want, got.?);
+        // At most the message just read and the one after it.
+        try std.testing.expect(stream.recv_buf.items.len <= 2 * (one.len + message.FrameHeader.encoded_size));
+    }
+    try std.testing.expect((try stream.recv(&buf)) == null);
+}
+
+test "server streaming: a message split across frames is given its room once its header is in" {
+    const allocator = std.testing.allocator;
+
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
+    defer server_data.deinit(allocator);
+    try buildServerPreface(allocator, &server_data);
+
+    const big = "y" ** 3000;
+    try buildStreamingResponseIn(allocator, &server_data, 1, &.{big}, 0, 1000);
+
+    var pipe = TestPipe.init(allocator, server_data.items);
+    defer pipe.deinit();
+    var ch = Channel.init(allocator, pipe.reader(), pipe.writer(), "test.example.com", .{});
+    try ch.handshake();
+    var stream = try ch.serverStream("/test.Service/StreamMethod", "request", .{});
+    defer stream.deinit();
+
+    var buf: [4096]u8 = undefined;
+    const got = try stream.recv(&buf);
+    try std.testing.expectEqualStrings(big, got.?);
+    // Exactly the message and its header: not a frame at a time, which
+    // grows past it.
+    try std.testing.expectEqual(big.len + message.FrameHeader.encoded_size, stream.recv_buf.capacity);
+}
+
+test "server streaming: recvPart hands a message out a piece at a time, holding no more than a frame of it" {
+    const allocator = std.testing.allocator;
+
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
+    defer server_data.deinit(allocator);
+    try buildServerPreface(allocator, &server_data);
+
+    var big: [3000]u8 = undefined;
+    for (&big, 0..) |*b, i| b.* = @truncate(i * 7);
+    try buildStreamingResponseIn(allocator, &server_data, 1, &.{ &big, "", "tail" }, 0, 1000);
+
+    var pipe = TestPipe.init(allocator, server_data.items);
+    defer pipe.deinit();
+    var ch = Channel.init(allocator, pipe.reader(), pipe.writer(), "test.example.com", .{});
+    try ch.handshake();
+    var stream = try ch.serverStream("/test.Service/StreamMethod", "request", .{});
+    defer stream.deinit();
+
+    var buf: [512]u8 = undefined;
+    var got: [3000]u8 = undefined;
+    var at: usize = 0;
+    while (true) {
+        const part = (try stream.recvPart(&buf)).?;
+        try std.testing.expectEqual(@as(u32, 3000), part.len);
+        try std.testing.expectEqual(@as(u32, @intCast(at)), part.offset);
+        @memcpy(got[at..][0..part.bytes.len], part.bytes);
+        at += part.bytes.len;
+        // A frame is read only once the one before it is: one frame, and
+        // no more room than it takes.
+        try std.testing.expect(stream.recv_buf.capacity <= 1000);
+        if (part.last()) break;
+    }
+    // Read to the end of a frame, nothing is kept.
+    try std.testing.expectEqual(@as(usize, 0), stream.recv_buf.capacity);
+    try std.testing.expectEqualSlices(u8, &big, &got);
+
+    const empty = (try stream.recvPart(&buf)).?;
+    try std.testing.expectEqual(@as(u32, 0), empty.len);
+    try std.testing.expect(empty.last());
+
+    const tail = (try stream.recvPart(&buf)).?;
+    try std.testing.expectEqualStrings("tail", tail.bytes);
+    try std.testing.expect(tail.last());
+
+    try std.testing.expect((try stream.recvPart(&buf)) == null);
+    try std.testing.expect(stream.getStatus().isOk());
+}
+
 test "server streaming with error status" {
     const allocator = std.testing.allocator;
 
-    var server_data = std.ArrayListUnmanaged(u8){};
+    var server_data: std.ArrayListUnmanaged(u8) = .empty;
     defer server_data.deinit(allocator);
 
     try buildServerPreface(allocator, &server_data);
@@ -1873,7 +2070,7 @@ const FakeDialer = struct {
     }
 
     fn fakeDialFn(ctx: *anyopaque, _: resolver_mod.Endpoint) dialer_mod.DialError!dialer_mod.DialResult {
-        const self: *FakeDialer = @alignCast(@ptrCast(ctx));
+        const self: *FakeDialer = @ptrCast(@alignCast(ctx));
         const conn = self.allocator.create(FakeConn) catch return dialer_mod.DialError.IoError;
         conn.* = .{ .data = self.server_data, .shared_pos = &self.shared_pos, .write_buf = .{}, .allocator = self.allocator };
         return .{
@@ -1893,7 +2090,7 @@ const FakeConn = struct {
 };
 
 fn fakeReadFn(ctx: *const anyopaque, buf: []u8) anyerror!usize {
-    const conn: *FakeConn = @constCast(@alignCast(@ptrCast(ctx)));
+    const conn: *FakeConn = @ptrCast(@alignCast(@constCast(ctx)));
     if (conn.shared_pos.* >= conn.data.len) return 0;
     const available = conn.data[conn.shared_pos.*..];
     const len = @min(buf.len, available.len);
@@ -1903,13 +2100,13 @@ fn fakeReadFn(ctx: *const anyopaque, buf: []u8) anyerror!usize {
 }
 
 fn fakeWriteFn(ctx: *const anyopaque, data: []const u8) anyerror!usize {
-    const conn: *FakeConn = @constCast(@alignCast(@ptrCast(ctx)));
+    const conn: *FakeConn = @ptrCast(@alignCast(@constCast(ctx)));
     conn.write_buf.appendSlice(conn.allocator, data) catch return error.IoError;
     return data.len;
 }
 
 fn fakeCloseFn(ctx: *anyopaque) void {
-    const conn: *FakeConn = @alignCast(@ptrCast(ctx));
+    const conn: *FakeConn = @ptrCast(@alignCast(ctx));
     conn.write_buf.deinit(conn.allocator);
     conn.allocator.destroy(conn);
 }
@@ -2051,12 +2248,12 @@ const CountingBalancer = struct {
     }
 
     fn reportSuccessFn(ctx: *anyopaque, _: resolver_mod.Endpoint) void {
-        const self: *CountingBalancer = @alignCast(@ptrCast(ctx));
+        const self: *CountingBalancer = @ptrCast(@alignCast(ctx));
         self.success_count += 1;
     }
 
     fn reportFailureFn(ctx: *anyopaque, _: resolver_mod.Endpoint) void {
-        const self: *CountingBalancer = @alignCast(@ptrCast(ctx));
+        const self: *CountingBalancer = @ptrCast(@alignCast(ctx));
         self.failure_count += 1;
     }
 };
