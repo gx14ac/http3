@@ -144,11 +144,14 @@ pub const StringError = error{
     UnexpectedEnd,
     IntegerOverflow,
     HuffmanDecodingError,
+    /// More than decode_buf holds.
+    BufferTooSmall,
 };
 
 /// Decode a string literal. Returns (string_slice, bytes_consumed).
-/// The returned slice points into the input data (no allocation for raw strings).
-/// Huffman-encoded strings are decoded into decode_buf.
+/// The string is written into decode_buf, raw or Huffman-encoded, and the
+/// returned slice is there: it outlives the input, which a caller may read
+/// into memory it frees once the block is decoded.
 pub fn decodeString(data: []const u8, decode_buf: []u8) StringError!struct { value: []const u8, consumed: usize } {
     if (data.len == 0) return StringError.UnexpectedEnd;
 
@@ -169,7 +172,9 @@ pub fn decodeString(data: []const u8, decode_buf: []u8) StringError!struct { val
         return .{ .value = decode_buf[0..decoded_len], .consumed = header_len + str_len };
     }
 
-    return .{ .value = raw, .consumed = header_len + str_len };
+    if (raw.len > decode_buf.len) return StringError.BufferTooSmall;
+    @memcpy(decode_buf[0..raw.len], raw);
+    return .{ .value = decode_buf[0..raw.len], .consumed = header_len + str_len };
 }
 
 /// Encode a string literal (without Huffman). Returns bytes written.
@@ -284,27 +289,30 @@ pub const DynamicTable = struct {
         self.len -= 1;
     }
 
+    /// Moves the live entries to the front of storage, in place. Entries
+    /// are appended as they come and the oldest leave first, so from the
+    /// oldest to the newest each starts past the one before, and moving
+    /// them down in that order never overwrites one not yet moved. In
+    /// place rather than through a second 8 KiB buffer on the stack: on a
+    /// task with a fixed stack that buffer is paid for the whole time.
     fn compactStorage(self: *DynamicTable) void {
-        var new_storage: [8192]u8 = undefined;
         var offset: usize = 0;
 
-        var i: usize = 0;
-        while (i < self.len) : (i += 1) {
+        var i: usize = self.len;
+        while (i > 0) {
+            i -= 1;
             const actual = (self.head + i) % max_entries;
             const entry = &self.entries[actual];
 
-            const name = self.storage[entry.name_start..][0..entry.name_len];
-            @memcpy(new_storage[offset..][0..name.len], name);
+            std.mem.copyForwards(u8, self.storage[offset..][0..entry.name_len], self.storage[entry.name_start..][0..entry.name_len]);
             entry.name_start = @intCast(offset);
-            offset += name.len;
+            offset += entry.name_len;
 
-            const value = self.storage[entry.value_start..][0..entry.value_len];
-            @memcpy(new_storage[offset..][0..value.len], value);
+            std.mem.copyForwards(u8, self.storage[offset..][0..entry.value_len], self.storage[entry.value_start..][0..entry.value_len]);
             entry.value_start = @intCast(offset);
-            offset += value.len;
+            offset += entry.value_len;
         }
 
-        @memcpy(self.storage[0..offset], new_storage[0..offset]);
         self.storage_used = offset;
     }
 };
@@ -316,6 +324,8 @@ pub const DecodeError = error{
     IntegerOverflow,
     InvalidIndex,
     HuffmanDecodingError,
+    /// The block's names and values are more than decode_buf holds.
+    BufferTooSmall,
 };
 
 pub const Decoder = struct {
@@ -338,10 +348,13 @@ pub const Decoder = struct {
     /// Decode a header block into the provided output slice. Returns headers decoded count.
     /// Caller must ensure decode_buf outlives any use of returned HeaderField slices,
     /// as Huffman-decoded name/value strings point into decode_buf.
+    /// Every name and value decode puts in headers_out is in decode_buf:
+    /// not in block, which the caller may free, nor in the dynamic table,
+    /// whose storage moves as entries are added.
     pub fn decode(self: *Decoder, block: []const u8, headers_out: []HeaderField, decode_buf: []u8) DecodeError!usize {
         var pos: usize = 0;
         var count: usize = 0;
-        var buf_offset: usize = 0;
+        var used: usize = 0;
 
         while (pos < block.len) {
             if (count >= headers_out.len) break;
@@ -353,27 +366,16 @@ pub const Decoder = struct {
                 const result = decodeInteger(block[pos..], 7) catch |e| return decodeIntErr(e);
                 pos += result.consumed;
                 const field = self.lookup(result.value) orelse return DecodeError.InvalidIndex;
-                headers_out[count] = field;
+                const name = try keep(decode_buf, &used, field.name);
+                const value = try keep(decode_buf, &used, field.value);
+                headers_out[count] = .{ .name = name, .value = value };
                 count += 1;
             } else if (b & 0x40 != 0) {
                 // §6.2.1 Literal with incremental indexing
-                const field = try self.decodeLiteral(block[pos..], 6, decode_buf[buf_offset..], &pos);
-                // decodeLiteral consumes decode_buf for: value always, name only if literal.
-                // Detect indexed name: field.name won't point into our decode_buf sub-slice.
-                const name_in_buf = @intFromPtr(field.name.ptr) >= @intFromPtr(decode_buf[buf_offset..].ptr) and
-                    @intFromPtr(field.name.ptr) < @intFromPtr(decode_buf[buf_offset..].ptr) + decode_buf[buf_offset..].len;
-                const decoded_len = if (name_in_buf) field.name.len + field.value.len else field.value.len;
-                buf_offset += decoded_len;
-                // Copy name/value to fresh decode_buf space before insert, because name may
-                // point into dynamic_table.storage which compactStorage() moves.
-                const safe_name = decode_buf[buf_offset..][0..field.name.len];
-                @memcpy(safe_name, field.name);
-                buf_offset += field.name.len;
-                const safe_value = decode_buf[buf_offset..][0..field.value.len];
-                @memcpy(safe_value, field.value);
-                buf_offset += field.value.len;
-                self.dynamic_table.insert(safe_name, safe_value);
-                headers_out[count] = .{ .name = safe_name, .value = safe_value };
+                const field = try self.decodeLiteral(block[pos..], 6, decode_buf[used..], &pos);
+                used += field.name.len + field.value.len;
+                self.dynamic_table.insert(field.name, field.value);
+                headers_out[count] = field;
                 count += 1;
             } else if (b & 0x20 != 0) {
                 // §6.3 Dynamic table size update
@@ -382,11 +384,8 @@ pub const Decoder = struct {
                 self.dynamic_table.setMaxSize(result.value);
             } else {
                 // §6.2.2 / §6.2.3 Literal without indexing / never indexed
-                const prefix: u3 = 4;
-                const field = try self.decodeLiteral(block[pos..], prefix, decode_buf[buf_offset..], &pos);
-                const name_in_buf2 = @intFromPtr(field.name.ptr) >= @intFromPtr(decode_buf[buf_offset..].ptr) and
-                    @intFromPtr(field.name.ptr) < @intFromPtr(decode_buf[buf_offset..].ptr) + decode_buf[buf_offset..].len;
-                buf_offset += if (name_in_buf2) field.name.len + field.value.len else field.value.len;
+                const field = try self.decodeLiteral(block[pos..], 4, decode_buf[used..], &pos);
+                used += field.name.len + field.value.len;
                 headers_out[count] = field;
                 count += 1;
             }
@@ -395,38 +394,48 @@ pub const Decoder = struct {
         return count;
     }
 
+    /// Copies s to decode_buf at used.
+    fn keep(decode_buf: []u8, used: *usize, s: []const u8) DecodeError![]const u8 {
+        if (s.len > decode_buf.len - used.*) return DecodeError.BufferTooSmall;
+        const out = decode_buf[used.*..][0..s.len];
+        @memcpy(out, s);
+        used.* += s.len;
+        return out;
+    }
+
+    /// The name and then the value, both written to the front of buf.
     fn decodeLiteral(self: *const Decoder, data: []const u8, prefix: u3, buf: []u8, pos: *usize) DecodeError!HeaderField {
         const idx_result = decodeInteger(data, prefix) catch |e| return decodeIntErr(e);
         var offset = idx_result.consumed;
 
         var name: []const u8 = undefined;
-        var name_len: usize = 0;
         if (idx_result.value != 0) {
             // Name from index
             const field = self.lookup(idx_result.value) orelse return DecodeError.InvalidIndex;
-            name = field.name;
+            var used: usize = 0;
+            name = try keep(buf, &used, field.name);
         } else {
             // Name as literal
-            const str_result = decodeString(data[offset..], buf) catch |e| switch (e) {
-                StringError.UnexpectedEnd => return DecodeError.UnexpectedEnd,
-                StringError.IntegerOverflow => return DecodeError.IntegerOverflow,
-                StringError.HuffmanDecodingError => return DecodeError.HuffmanDecodingError,
-            };
+            const str_result = decodeString(data[offset..], buf) catch |e| return decodeStrErr(e);
             name = str_result.value;
-            name_len = str_result.value.len;
             offset += str_result.consumed;
         }
 
         // Value as literal
-        const val_result = decodeString(data[offset..], buf[name_len..]) catch |e| switch (e) {
-            StringError.UnexpectedEnd => return DecodeError.UnexpectedEnd,
-            StringError.IntegerOverflow => return DecodeError.IntegerOverflow,
-            StringError.HuffmanDecodingError => return DecodeError.HuffmanDecodingError,
-        };
+        const val_result = decodeString(data[offset..], buf[name.len..]) catch |e| return decodeStrErr(e);
         offset += val_result.consumed;
 
         pos.* += offset;
         return .{ .name = name, .value = val_result.value };
+    }
+
+    fn decodeStrErr(e: StringError) DecodeError {
+        return switch (e) {
+            StringError.UnexpectedEnd => DecodeError.UnexpectedEnd,
+            StringError.IntegerOverflow => DecodeError.IntegerOverflow,
+            StringError.HuffmanDecodingError => DecodeError.HuffmanDecodingError,
+            StringError.BufferTooSmall => DecodeError.BufferTooSmall,
+        };
     }
 
     fn decodeIntErr(e: IntegerError) DecodeError {
@@ -791,6 +800,67 @@ test "dynamic table eviction" {
     // Oldest "a" should be evicted
     const second = dt.get(1).?;
     try std.testing.expectEqualStrings("c", second.name);
+}
+
+test "dynamic table: entries read back whole after storage is compacted, many times over" {
+    // As large as storage, so live entries fill most of it when it is
+    // compacted and where they go overlaps where they were.
+    var dt = DynamicTable.init(8192);
+    var name_buf: [16]u8 = undefined;
+    var value_buf: [300]u8 = undefined;
+    // Entries of different sizes, far more bytes in all than storage
+    // holds, so it is compacted again and again with live entries spread
+    // through it.
+    var n: usize = 0;
+    while (n < 400) : (n += 1) {
+        const name = std.fmt.bufPrint(&name_buf, "h{d}", .{n}) catch unreachable;
+        const vlen = 20 + (n * 37) % 260;
+        @memset(value_buf[0..vlen], @as(u8, @truncate('a' + n % 26)));
+        dt.insert(name, value_buf[0..vlen]);
+
+        var i: usize = 0;
+        while (i < dt.len) : (i += 1) {
+            const k = n - i;
+            const f = dt.get(i).?;
+            const want = std.fmt.bufPrint(&name_buf, "h{d}", .{k}) catch unreachable;
+            try std.testing.expectEqualStrings(want, f.name);
+            try std.testing.expectEqual(20 + (k * 37) % 260, f.value.len);
+            for (f.value) |c| try std.testing.expectEqual(@as(u8, @truncate('a' + k % 26)), c);
+        }
+    }
+}
+
+test "decoder: names and values are in decode_buf, and outlive the block" {
+    var enc = Encoder.init(4096);
+    var block: [256]u8 = undefined;
+    var n: usize = 0;
+    n += enc.encodeHeader(block[n..], "grpc-status", "13", .without_indexing);
+    n += enc.encodeHeader(block[n..], "grpc-message", "the reason", .with_indexing);
+    n += enc.encodeHeader(block[n..], "content-type", "application/grpc", .without_indexing);
+
+    var dec = Decoder.init(4096);
+    var fields: [8]HeaderField = undefined;
+    var buf: [256]u8 = undefined;
+    const count = try dec.decode(block[0..n], &fields, &buf);
+    try std.testing.expectEqual(@as(usize, 3), count);
+    // The block is gone (a caller reads it into memory it frees).
+    @memset(&block, 0xAA);
+    try std.testing.expectEqualStrings("grpc-status", fields[0].name);
+    try std.testing.expectEqualStrings("13", fields[0].value);
+    try std.testing.expectEqualStrings("grpc-message", fields[1].name);
+    try std.testing.expectEqualStrings("the reason", fields[1].value);
+    try std.testing.expectEqualStrings("application/grpc", fields[2].value);
+}
+
+test "decoder: a block larger than decode_buf is refused, not written past it" {
+    var enc = Encoder.init(4096);
+    var block: [256]u8 = undefined;
+    const n = enc.encodeHeader(&block, "x-long", "v" ** 100, .without_indexing);
+
+    var dec = Decoder.init(4096);
+    var fields: [8]HeaderField = undefined;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectError(DecodeError.BufferTooSmall, dec.decode(block[0..n], &fields, &buf));
 }
 
 test "encoder/decoder roundtrip" {
